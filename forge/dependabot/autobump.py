@@ -39,7 +39,13 @@ from forge.shared.automerge import (
     working_copy_base,
     working_diff,
 )
-from forge.shared.forge_ci import CIVerdict, has_ci_workflows, wait_for_status
+from forge.shared.forge_ci import (
+    CIVerdict,
+    has_ci_workflows,
+    origin_url,
+    parse_soft_serve_remote,
+    wait_for_status,
+)
 from forge.shared.signoff import SignoffResult, SignoffSeat, full_quorum_signoff
 from forge.task_worker.tester import run_tests
 from forge.task_worker.vcs import VCSError, detect_vcs, get_changed_files, revert_changes
@@ -87,15 +93,35 @@ def _supersede(repo_path: Path, candidate: BumpCandidate, branch: str, log) -> l
         return []
 
 
-def ci_gate(repo_path: Path, change_id: str, log: Callable[[str], None]) -> tuple[bool, str]:
+def ci_is_suite_of_record(repo_path: Path) -> bool:
+    """True when the forge's CI run can stand in for the local suite: the gate is on, the repo
+    has workflows, and origin is a forge whose commit status can be read.
+
+    The forge runs the same suite on the pushed commit (plus jobs a local run cannot, such as
+    service containers) and its verdict already gates the merge, so running it locally first
+    is a second copy of the same check that needs its own sandbox. Any doubt returns False and
+    the local suite runs as before."""
+    if settings.ci_gate.strip().lower() == "off" or not has_ci_workflows(repo_path):
+        return False
+    try:
+        return parse_soft_serve_remote(origin_url(repo_path)) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ci_gate(
+    repo_path: Path, change_id: str, log: Callable[[str], None], *, require: bool = False
+) -> tuple[bool, str]:
     """The forge-CI gate, run after the bump branch is pushed and before main advances.
 
     Returns (may_merge, reason). ``reason`` is '' when the forge reported success, a note when
-    the gate did not apply (and the local gates stand alone), or the failure text."""
+    the gate did not apply (and the local gates stand alone), or the failure text. *require*
+    makes anything short of a success verdict a miss — set when the local suite was skipped in
+    favour of this gate, so there is nothing else to fall back on."""
     mode = settings.ci_gate.strip().lower()
-    if mode == "off":
+    if mode == "off" and not require:
         return True, "forge CI gate off"
-    required = mode == "required"
+    required = require or mode == "required"
     if not has_ci_workflows(repo_path):
         if required:
             return False, "forge CI gate: the repo has no .github/workflows to produce a verdict"
@@ -311,16 +337,23 @@ def auto_bump(
     if not verdict.ok:
         return _advisory(f"manifest-only gate: {verdict.reason}")
 
-    # 4. Gate — green suite (uv run pytest re-syncs the env to the bumped lock).
-    passed, output = run_tests(repo_path)
-    if not passed:
-        return _advisory(f"green-suite gate failed:\n{output[-800:]}", passed=False)
+    # 4. Gate — green suite (uv run pytest re-syncs the env to the bumped lock). When this run
+    # will merge only on the forge's CI verdict for the pushed commit, that run IS the suite:
+    # the local copy is skipped and the CI gate below becomes mandatory.
+    suite_on_forge = auto_merge and ci_is_suite_of_record(repo_path)
+    passed: bool | None = None
+    if suite_on_forge:
+        log("suite: delegated to forge CI on the pushed commit (local run skipped)")
+    else:
+        passed, output = run_tests(repo_path)
+        if not passed:
+            return _advisory(f"green-suite gate failed:\n{output[-800:]}", passed=False)
 
     # 5. Gate — full-quorum supply-chain sign-off over the diff + evidence.
     so = _signoff(working_diff(repo_path), pr_ref=branch, context=render_evidence(evidence))
     if not so.approved:
         detail = so.reason + (f"; blockers: {'; '.join(so.blockers[:3])}" if so.blockers else "")
-        return _advisory(f"sign-off gate: {detail}", passed=True, so=so)
+        return _advisory(f"sign-off gate: {detail}", passed=passed, so=so)
 
     # 6. Action — push the branch; advance main only under the explicit flag. A merge leaves
     # the working copy on the bump commit (that IS main now); a plain branch reparks so the
@@ -335,11 +368,12 @@ def auto_bump(
         if auto_merge:
             # 7. Gate — the forge's own CI verdict on the pushed commit. A miss ends in
             # advisory with the branch already on origin; it never falls through to a merge.
-            may_merge, ci_note = ci_gate(repo_path, push.change_id, log)
+            may_merge, ci_note = ci_gate(repo_path, push.change_id, log, require=suite_on_forge)
             if not may_merge:
                 log(f"advisory: {ci_note}")
                 repark_working_copy(repo_path, base)
-                return _file_advisory(ci_note, push, passed=True, so=so)
+                return _file_advisory(ci_note, push, passed=passed, so=so)
+            passed = True  # locally green, or green on the forge
             if ci_note:
                 log(ci_note)
             advance_main(repo_path, push.change_id)
@@ -359,7 +393,7 @@ def auto_bump(
             reason=f"VCS action failed after all gates passed: {e}",
             candidate=candidate,
             evidence=evidence,
-            tests_passed=True,
+            tests_passed=passed,
         )
 
     superseded = _supersede(repo_path, candidate, branch, log)
@@ -370,7 +404,7 @@ def auto_bump(
         ci_note,
         candidate,
         evidence,
-        passed=True,
+        passed=passed,
         so=so,
         change_id=push.change_id,
         branch_updated=push.updated,
@@ -384,7 +418,7 @@ def auto_bump(
         change_id=push.change_id,
         merged_to_main=merged,
         evidence=evidence,
-        tests_passed=True,
+        tests_passed=passed,
     )
 
 

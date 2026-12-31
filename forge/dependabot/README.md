@@ -69,7 +69,10 @@ ecosystem. Backends:
   already on origin. `DEPENDABOT_CI_GATE` is `auto` (gate when the repo has
   `.github/workflows` and origin's status is readable, otherwise local gates only),
   `required` (no verdict, no merge) or `off`; `DEPENDABOT_CI_TIMEOUT` bounds the wait
-  (default 3600s).
+  (default 3600s). When that gate will decide the merge — `--auto-merge`, workflows present,
+  a readable forge status — the forge run is the suite of record: the local suite is skipped
+  and the CI gate becomes mandatory (anything but `success` is advisory). Branch-only runs and
+  repos without readable CI run the suite locally as before.
 - **Advisory branch**: everything else (major bumps, any gate miss, missing risk evidence, or a
   degraded quorum) — pushed as a branch with a Forge task filed for human review.
 

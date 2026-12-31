@@ -12,6 +12,7 @@ from forge.shared.automerge import ManifestOnlyVerdict, PushResult
 from forge.shared.signoff import SignoffResult
 
 _REAL_CI_GATE = ab.ci_gate  # captured before the `loop` fixture patches it
+_REAL_SUITE_OF_RECORD = ab.ci_is_suite_of_record
 
 
 def _candidate(delta: str = "minor") -> BumpCandidate:
@@ -106,6 +107,7 @@ def loop(monkeypatch, tmp_path):
         "reconcile_tasks": patch.object(ab, "reconcile_tasks", return_value=False),
         "ci_gate": patch.object(ab, "ci_gate", return_value=(True, "")),
         "list_bump_branches": patch.object(ab, "list_bump_branches", return_value=[]),
+        "ci_is_suite_of_record": patch.object(ab, "ci_is_suite_of_record", return_value=False),
         "revert_changes": patch.object(ab, "revert_changes"),
         "get_changed_files": patch.object(ab, "get_changed_files", return_value=[]),
         "working_copy_base": patch.object(ab, "working_copy_base", return_value="base123"),
@@ -569,3 +571,87 @@ def test_all_deferred_is_a_quiet_no_candidates_run(loop, tmp_path):
     loop["apply_bump"].assert_not_called()
     loop["push_branch"].assert_not_called()
     loop["emit_advisory"].assert_not_called()
+
+
+# --- forge CI as the suite of record ----------------------------------------
+
+
+def test_auto_merge_with_readable_ci_skips_the_local_suite(loop, tmp_path):
+    loop["ci_is_suite_of_record"].return_value = True
+    logged: list[str] = []
+    result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=logged.append)
+    assert result.status == "merged" and result.tests_passed is True
+    loop["run_tests"].assert_not_called()
+    loop["_signoff"].assert_called_once()  # the sign-off still runs before the push
+    assert loop["ci_gate"].call_args.kwargs == {"require": True}
+    assert any("delegated to forge CI" in line for line in logged)
+
+
+def test_delegated_suite_with_red_ci_never_merges(loop, tmp_path):
+    loop["ci_is_suite_of_record"].return_value = True
+    loop["ci_gate"].return_value = (False, "forge CI gate: failure on abc — test")
+    result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=lambda m: None)
+    assert result.status == "advisory" and result.tests_passed is None
+    loop["advance_main"].assert_not_called()
+    loop["run_tests"].assert_not_called()
+
+
+def test_branch_only_run_keeps_the_local_suite(loop, tmp_path):
+    loop["ci_is_suite_of_record"].return_value = True  # readable CI, but nothing waits for it
+    ab.auto_bump(tmp_path, project="Meta", log=lambda m: None)
+    loop["run_tests"].assert_called_once()
+    loop["ci_gate"].assert_not_called()
+
+
+def test_without_readable_ci_the_local_suite_runs_and_the_gate_is_not_mandatory(loop, tmp_path):
+    ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=lambda m: None)
+    loop["run_tests"].assert_called_once()
+    assert loop["ci_gate"].call_args.kwargs == {"require": False}
+
+
+class TestSuiteOfRecord:
+    def _repo(self, tmp_path, monkeypatch, url: str, *, workflows: bool = True):
+        if workflows:
+            (tmp_path / ".github" / "workflows").mkdir(parents=True)
+            (tmp_path / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+        monkeypatch.setattr(ab, "origin_url", lambda repo: url)
+        monkeypatch.setattr(ab.settings, "ci_gate", "auto")
+        return tmp_path
+
+    def test_soft_serve_origin_with_workflows(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path, monkeypatch, "ssh://code.example:23232/ssws/soft")
+        assert _REAL_SUITE_OF_RECORD(repo) is True
+
+    def test_github_origin_keeps_the_local_suite(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path, monkeypatch, "https://github.com/erewhon/forge.git")
+        assert _REAL_SUITE_OF_RECORD(repo) is False
+
+    def test_no_workflows_keeps_the_local_suite(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path, monkeypatch, "ssh://code.example/x/y", workflows=False)
+        assert _REAL_SUITE_OF_RECORD(repo) is False
+
+    def test_gate_off_keeps_the_local_suite(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path, monkeypatch, "ssh://code.example/x/y")
+        monkeypatch.setattr(ab.settings, "ci_gate", "off")
+        assert _REAL_SUITE_OF_RECORD(repo) is False
+
+    def test_origin_lookup_failure_keeps_the_local_suite(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path, monkeypatch, "")
+
+        def boom(_repo):
+            raise OSError("no git")
+
+        monkeypatch.setattr(ab, "origin_url", boom)
+        assert _REAL_SUITE_OF_RECORD(repo) is False
+
+
+def test_required_gate_treats_an_unreadable_forge_as_a_miss(monkeypatch, tmp_path):
+    from forge.shared.forge_ci import CIVerdict
+
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    monkeypatch.setattr(ab.settings, "ci_gate", "auto")
+    monkeypatch.setattr(ab, "commit_sha", lambda repo, rev: "f" * 40)
+    monkeypatch.setattr(ab, "wait_for_status", lambda *a, **k: CIVerdict("unsupported", "x"))
+    assert _REAL_CI_GATE(tmp_path, "abc", lambda m: None)[0] is True
+    assert _REAL_CI_GATE(tmp_path, "abc", lambda m: None, require=True)[0] is False
