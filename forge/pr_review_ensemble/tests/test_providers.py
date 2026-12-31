@@ -1,8 +1,8 @@
-"""The reviewer roster: three primary seats (sonnet-5, ling3, gemma), each a failover Pool
+"""The reviewer roster: three primary seats (sonnet-5, deepseek, venus), each a failover Pool
 whose backup is pulled in only when the primary is down, and every model routed through the LLM
 router so the whole roster is one endpoint + key. The sonnet seat keeps the Claude-family identity
 (proxied by default, native SDK when ``anthropic_base_url`` is cleared) and its
-``anthropic_enabled`` toggle. The all-local roster (ling3/gemma/flashnext) must stay
+``anthropic_enabled`` toggle. The all-local roster (deepseek/venus/qwen4) must stay
 fully router-local — no Anthropic executor anywhere in its chains.
 """
 
@@ -22,7 +22,7 @@ def _route_to_router(monkeypatch):
 def test_build_reviewer_slots_is_the_three_seat_roster(monkeypatch):
     monkeypatch.setattr(settings, "anthropic_enabled", True)
     slots = providers.build_reviewer_slots()
-    assert [s.provider for s in slots] == ["sonnet-5", "ling3", "gemma"]
+    assert [s.provider for s in slots] == ["sonnet-5", "deepseek", "venus"]
     assert all(s.active for s in slots)
 
 
@@ -31,15 +31,14 @@ def test_each_seat_is_a_failover_chain_with_the_expected_backup(monkeypatch):
     monkeypatch.setattr(settings, "anthropic_base_url", "http://router.internal:4010/v1")
     _route_to_router(monkeypatch)
 
-    sonnet, ling3, gemma = providers.build_reviewer_slots()
+    sonnet, deepseek, venus = providers.build_reviewer_slots()
 
     # sonnet-5: Claude primary + local coder break-glass backup.
     assert [e.model for e in sonnet.pool.executors] == [settings.anthropic_model, "coder"]
-    # ling3: slow hekaton primary + local Flash-Next, then kimi (cloud) — a hekaton outage
-    # degrades to a local reviewer, not straight to a metered seat. gemma: B70 primary +
-    # Lightning (gpt-oss's old backup slot since 2026-09-24) then glm (cloud). All via the router.
-    assert [e.model for e in ling3.pool.executors] == ["ling", "flash-next", "kimi"]
-    assert [e.model for e in gemma.pool.executors] == ["gemma", "lightning", "glm"]
+    # Local seats: the self-hosted primary, then cloud backups that only a non-local privacy
+    # tier lets the router serve. All via the router.
+    assert [e.model for e in deepseek.pool.executors] == ["dsv41", "glm", "kimi"]
+    assert [e.model for e in venus.pool.executors] == ["venus", "m3", "kimi"]
 
 
 def test_local_seats_and_backups_route_through_the_router(monkeypatch):
@@ -47,9 +46,9 @@ def test_local_seats_and_backups_route_through_the_router(monkeypatch):
     monkeypatch.setattr(settings, "anthropic_base_url", "http://router.internal:4010/v1")
     _route_to_router(monkeypatch)
 
-    _, ling3, gemma = providers.build_reviewer_slots()
+    _, deepseek, venus = providers.build_reviewer_slots()
 
-    for slot in (ling3, gemma):
+    for slot in (deepseek, venus):
         for ex in slot.pool.executors:
             assert ex.kind == "openai"
             assert ex.base_url == "http://router.internal:4010/v1"
@@ -61,7 +60,7 @@ def test_roster_for_lane_routes_local_and_fails_closed_to_frontier(monkeypatch):
     _route_to_router(monkeypatch)
 
     local = providers.roster_for_lane("local")
-    assert [s.provider for s in local] == ["ling3", "gemma", "flashnext"]
+    assert [s.provider for s in local] == ["deepseek", "venus", "qwen4"]
     assert [s.provider for s in providers.roster_for_lane("frontier")][0] == "sonnet-5"
     # An unknown lane value gets the expensive-but-safer frontier roster, never local.
     assert [s.provider for s in providers.roster_for_lane("bogus")][0] == "sonnet-5"
@@ -72,13 +71,13 @@ def test_local_roster_is_the_three_family_trio_and_fully_local(monkeypatch):
 
     slots = providers.build_local_reviewer_slots()
 
-    assert [s.provider for s in slots] == ["ling3", "gemma", "flashnext"]
+    assert [s.provider for s in slots] == ["deepseek", "venus", "qwen4"]
     assert all(s.active for s in slots)
-    # Flash-Next keeps its Zen backups (m3/kimi) — cloud, but only reached on failover; the
+    # The cloud backups stay listed (the router refuses them under the local tier); the
     # primaries are all self-hosted. Fully local-first means every executor in every chain is
     # a router-backed OpenAI-compat one — no Anthropic executor can appear anywhere.
-    flashnext = slots[2]
-    assert [e.model for e in flashnext.pool.executors] == ["flash-next", "m3", "kimi"]
+    assert [slot.pool.executors[0].model for slot in slots] == ["dsv41", "venus", "qwen4"]
+    assert [e.model for e in slots[2].pool.executors] == ["qwen4", "glm"]
     for slot in slots:
         for ex in slot.pool.executors:
             assert ex.kind == "openai"
@@ -161,7 +160,7 @@ def test_sonnet_seat_skipped_when_disabled(monkeypatch):
     assert slot.skipped_reason == "disabled in config"
     # Still in the roster (attempted-but-skipped for quorum accounting); local seats stay active.
     labels = [(s.provider, s.active) for s in providers.build_reviewer_slots()]
-    assert labels == [("sonnet-5", False), ("ling3", True), ("gemma", True)]
+    assert labels == [("sonnet-5", False), ("deepseek", True), ("venus", True)]
 
 
 # --- configured roster (PR_REVIEW_ENSEMBLE_ROSTER) ---
@@ -207,9 +206,9 @@ def test_rosters_are_overridden_independently(monkeypatch):
     monkeypatch.setattr(settings, "roster", _OPUS_ONLY)
     assert [s.provider for s in providers.roster_for_lane("frontier")] == ["opus"]
     assert [s.provider for s in providers.roster_for_lane("local")] == [
-        "ling3",
-        "gemma",
-        "flashnext",
+        "deepseek",
+        "venus",
+        "qwen4",
     ]
 
     monkeypatch.setattr(settings, "roster", None)
@@ -242,8 +241,8 @@ def test_rotation_pool_keeps_the_builtin_order(monkeypatch):
     monkeypatch.setattr(settings, "anthropic_enabled", True)
     monkeypatch.setattr(settings, "roster", None)
     slots = providers.build_reviewer_slots()
-    pool = providers.rotation_pool(slots, role="aggregator", preferred="gemma")
-    assert [e.model for e in pool.executors] == ["gemma", settings.anthropic_model, "ling"]
+    pool = providers.rotation_pool(slots, role="aggregator", preferred="venus")
+    assert [e.model for e in pool.executors] == ["venus", settings.anthropic_model, "dsv41"]
 
 
 def test_roster_parses_from_the_environment(monkeypatch):

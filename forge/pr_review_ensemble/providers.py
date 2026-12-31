@@ -4,36 +4,35 @@ creds server-side), so the whole roster is one endpoint + one key.
 
 The roster is the single source of reviewers shared by the PR-review ensemble, the coding-pipeline
 epic gate, wave-verify, the testing ensemble, and the Dependabot bumper — reconfigure it here and
-every reviewer changes at once. Default: three diverse primary seats, two of them local — Claude
-Sonnet (the frontier anchor), Ling 3 flash on hekaton (seated 2026-08-22; qualeval v2 code_review
-0.91, the best local reviewer ever measured), and Gemma 4 26B on the talos B70 card 1 (seated
-2026-08-22; board #1 composite 0.93, code_review 0.84, the analyst seat: adversarial 0.90 /
-research 0.92, and the fleet's only Google-family model). Lightning (NVIDIA, code_review 0.84,
-~100 t/s) is the fast local backup on both local seats and holds a primary seat in the all-local
-roster. gpt-oss-120b (code_review 0.64, FP-heavy) lost its review seat on the 2026-08-22 board
-but stays reachable as a backup; cheaper cloud backups: GLM, MiniMax M3, Kimi. Diversity
-(distinct model families) over count. A disabled seat becomes a ``SkipExecutor`` slot:
-attempted-but-never-ok for quorum accounting, without a doomed network call.
+every reviewer changes at once. Diversity (distinct model families) over count. A disabled seat
+becomes a ``SkipExecutor`` slot: attempted-but-never-ok for quorum accounting, without a doomed
+network call.
+
+Seats as of 2026-12-30 (the Ling 3 / Gemma 4 / Flash-Next trio is no longer served; the router
+answers 404 for those aliases):
+
+- **deepseek** — DeepSeek-V4.1-Flash on the Spark pair (alias ``dsv41``). The strongest local
+  reviewer in both hand-graded ensemble-review rounds (2026-12-04).
+- **venus** — Agent-Venus-125B on delphi (alias ``venus``), the Flash-Next derivative that took
+  Flash-Next's place. On trial since 2026-12-30; its review quality is not yet measured.
+- **qwen4** — Qwen4-35B-A3B on talos (alias ``qwen4``). Fast and strong on codegen/tool use,
+  the weakest of the three on the quick code_review probe (0.57) — seated for family
+  diversity and availability, not as the lead reviewer.
+
+The frontier roster is Claude Sonnet (the anchor) plus the two stronger local reviewers,
+deepseek and venus. ``build_local_reviewer_slots`` is the all-local roster (deepseek / venus /
+qwen4 — DeepSeek, inclusionAI-Qwen, Qwen; zero cloud seats), serving the ROUTINE lane and the
+``shadow`` pass.
+
+Backups are cloud aliases, so they only ever run on a roster whose privacy tier admits them:
+under ``local`` the router refuses them and a down seat stays down — the sign-off then lacks
+its quorum and the caller's fail-closed path (an advisory, not a merge) takes over.
 
 Both rosters below are defaults. ``settings.roster`` / ``settings.local_roster`` replace them
 seat for seat on a host whose router serves different aliases (see ``_configured_slots``).
 
-``build_local_reviewer_slots`` is the all-local roster (Ling 3 / Gemma 4 / Lightning — three
-families, Ant/Google/NVIDIA, zero cloud seats), serving the ROUTINE lane and the ``shadow``
-pass run side by side with production to decide whether sonnet can be unseated.
-
-Serving contract for the Gemma seat: its 16k completion budget cannot be enforced server-side,
-so reviewers must send generous max_tokens — ``review_max_tokens`` (16384) covers it; do not
-lower it below 8192 or the v1 truncate-mid-flight trait returns. Ling 3 decodes on hekaton with
-T4 offload (~16 t/s, 128K slot since 2026-09-05; was CPU-only ~7 t/s on a 32K slot). Prefill is
-the budget item, not decode: it falls from ~285 t/s at 2K depth to ~120-160 t/s at 35K, and
-reasoning scales with the diff (~800 tok on qualeval probes, the full 3000-token budget on a 35K
-diff). Against the 300s per-provider timeout that fits ~15K-token diffs comfortably and ~25K
-marginally; past that the seat fails over to Lightning by design (depth probes 2026-09-05).
-Keep thinking ON for this seat: the 2026-09-05 A/B (code_review, 5 probes x3) scored 0.89 with
-thinking vs 0.82 without, 1 vs 3 false positives in 15 runs — thinking-off asserts defects it
-has not reasoned through, the expensive failure for an ensemble member. Thinking-off is a triage
-mode only, and Lightning already fills that niche.
+Reviews need room: keep ``review_max_tokens`` generous (16384); the local seats think before
+they answer and a small budget truncates the review mid-flight.
 """
 
 from __future__ import annotations
@@ -156,43 +155,33 @@ def _sonnet_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
     )
 
 
-def _ling3_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
-    """Local Ant/Bailing seat: primary is Ling-3.0-flash on hekaton (router alias `ling`,
-    llama-server-ling3 :5393, T4 offload, 128K slot, no drafter since 2026-09-05 — this seat's
-    diffs stay in the homelab). qualeval v2 0.92 composite, code_review 0.91 — the best local
-    reviewer ever measured (seated 2026-08-22, displacing gpt-oss from the review seat); the
-    2026-09-05 T4-path re-measure (cr 0.89) matched within noise. Its known flaw (tu-07:
-    fabricates instead of surfacing tool errors) never fires in a review seat — reviews use no
-    tools. ~16 t/s decode with depth-sensitive prefill (see module docstring): diffs past ~25K
-    tokens exceed the 300s timeout, so Flash-Next (local, delphi, review 0.91; replaced Lightning
-    here 2026-09-24) is the first backup, then kimi."""
-    primary = _router_executor("ling3", "ling", privacy=privacy)
-    return _failover_slot("ling3", primary, "ling", ["flash-next", "kimi"], privacy=privacy)
+def _deepseek_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
+    """Local DeepSeek seat: DeepSeek-V4.1-Flash on the Spark pair (router alias ``dsv41``,
+    thinking on). Strongest and only consistent reviewer in the two hand-graded ensemble-review
+    rounds of 2026-12-04; quick code_review 0.86 on the 1214 checkpoint. The pair serves this OR
+    GLM-5.3-Flash, never both, so the seat is down whenever GLM is swapped in. Cloud backups:
+    glm, then kimi."""
+    primary = _router_executor("deepseek", "dsv41", privacy=privacy)
+    return _failover_slot("deepseek", primary, "dsv41", ["glm", "kimi"], privacy=privacy)
 
 
-def _gemma_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
-    """Local Google seat: primary is Gemma 4 26B on the talos B70 card 1 (router alias `gemma`,
-    gemma-server :5392, ~62 t/s Vulkan — diffs stay in the homelab). qualeval v2 board #1
-    (0.93): code_review 0.84 (ties Lightning), adversarial 0.90 / research 0.92 — the panel's
-    analyst. Sampling params are held server-side; the 16k completion budget is NOT — callers
-    must keep max_tokens generous (review_max_tokens 16384 does). Lightning (local NVIDIA, fast;
-    took gpt-oss's backup slot 2026-09-24 when delphi became Flash-Next) is the first backup,
-    then glm (family-diverse cloud)."""
-    primary = _router_executor("gemma", "gemma", privacy=privacy)
-    return _failover_slot("gemma", primary, "gemma", ["lightning", "glm"], privacy=privacy)
+def _venus_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
+    """Local Venus seat: Agent-Venus-125B on delphi (router alias ``venus``), an agent finetune
+    of Qwen3.8-Flash-Next that replaced Flash-Next on delphi on 2026-12-30. Seated on the
+    strength of its parent (Flash-Next: quick code_review 0.84, rigorous in hand-graded round
+    2); Venus itself is on trial and its review lane is not yet measured. Cloud backups: m3,
+    then kimi."""
+    primary = _router_executor("venus", "venus", privacy=privacy)
+    return _failover_slot("venus", primary, "venus", ["m3", "kimi"], privacy=privacy)
 
 
-def _flashnext_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
-    """Local Qwen seat: primary is Qwen3.8-Flash-Next on delphi's Strix Halo (router alias
-    `flash-next`, flashnext-server :5391, ~23 t/s Vulkan — this seat's diffs stay in the homelab).
-    Seated 2026-09-24 in place of Lightning: qualeval v2 0.96 at model-card sampling with
-    code_review 0.91 (ties Ling 3 as the best local reviewer), while Lightning scored 0.22 on the
-    ensemble_review lane of real PRs (it reproduced the patch instead of reviewing it). Flash-Next's
-    own ensemble_review lane is not yet measured. The serving side carries the load-bearing flags
-    (reasoning-budget 3000, temp 1.0 / top_p 0.95 / top_k 20); review_max_tokens 16384 stays well
-    above the budget. Zen-hosted MiniMax m3 then kimi as cloud backups (family-diverse)."""
-    primary = _router_executor("flashnext", "flash-next", privacy=privacy)
-    return _failover_slot("flashnext", primary, "flash-next", ["m3", "kimi"], privacy=privacy)
+def _qwen4_slot(*, privacy: PrivacyTier) -> ReviewerSlot:
+    """Local Qwen seat: Qwen4-35B-A3B on talos (router alias ``qwen4``, both B70s, 160-320
+    t/s). qualeval 0.93 with codegen 1.00 / tool_use 0.98, but quick code_review 0.57 — the
+    weakest reviewer of the trio, here as the third family and the always-up seat. Cloud
+    backup: glm."""
+    primary = _router_executor("qwen4", "qwen4", privacy=privacy)
+    return _failover_slot("qwen4", primary, "qwen4", ["glm"], privacy=privacy)
 
 
 def _configured_slots(seats: list[RosterSeat], *, privacy: PrivacyTier) -> list[ReviewerSlot]:
@@ -211,27 +200,21 @@ def _configured_slots(seats: list[RosterSeat], *, privacy: PrivacyTier) -> list[
 
 
 def build_reviewer_slots(*, privacy: PrivacyTier | None = None) -> list[ReviewerSlot]:
-    """The frontier roster, in a stable order: sonnet (anchor) plus the two strongest local
-    reviewers on the 2026-08-22 board — Ling 3 (review 0.91) and Gemma 4 (review 0.84 + the
-    analyst profile). Each seat is a router-backed failover chain; Flash-Next covers the ling3
-    seat's failover so a hekaton outage degrades to a local reviewer, not a cloud seat.
+    """The frontier roster, in a stable order: sonnet (anchor) plus the two stronger local
+    reviewers — deepseek and venus. Each seat is a router-backed failover chain.
     Every seat sends ``privacy`` (default ``settings.frontier_privacy``) as X-Router-Privacy.
     ``settings.roster``, when set, replaces these seats outright."""
     tier = privacy or settings.frontier_privacy
     if settings.roster is not None:
         return _configured_slots(settings.roster, privacy=tier)
-    return [_sonnet_slot(privacy=tier), _ling3_slot(privacy=tier), _gemma_slot(privacy=tier)]
+    return [_sonnet_slot(privacy=tier), _deepseek_slot(privacy=tier), _venus_slot(privacy=tier)]
 
 
 def build_local_reviewer_slots(*, privacy: PrivacyTier | None = None) -> list[ReviewerSlot]:
-    """The all-local roster: Ling 3 (Ant), Gemma 4 (Google), Flash-Next (Qwen) — three
-    distinct families with zero cloud seats, every diff staying in the homelab, and three
-    complementary failure modes (slow-but-thorough, few-FP analyst, fast-and-disciplined).
-    Serves the ROUTINE lane (see ``roster_for_lane``) and the ``shadow`` pass; the frontier
-    roster keeps the gates where sonnet's unique catches clustered in the shadow trial.
-    Rewired 2026-08-22 from Lightning/gpt-oss/coder-next on the qualeval v2 board: gpt-oss
-    review 0.64 and coder-next 0.67 were the weakest links; both stay reachable as backups.
-    2026-09-24: the NVIDIA seat became the Qwen seat (Flash-Next, review 0.91, on delphi).
+    """The all-local roster: deepseek, venus, qwen4 — zero cloud seats, every diff staying in
+    the homelab. Serves the ROUTINE lane (see ``roster_for_lane``) and the ``shadow`` pass; the
+    frontier roster keeps the gates where sonnet's unique catches clustered in the shadow trial.
+    Rewired 2026-12-30 from Ling 3 / Gemma 4 / Flash-Next, none of which is served any more.
     Every seat sends ``privacy`` (default ``settings.local_privacy``, i.e. ``local``): the
     cloud backups stay listed but the router refuses them under ``local``, so "every diff
     staying in the homelab" is enforced on the wire, not just by the primaries' choice.
@@ -239,7 +222,7 @@ def build_local_reviewer_slots(*, privacy: PrivacyTier | None = None) -> list[Re
     tier = privacy or settings.local_privacy
     if settings.local_roster is not None:
         return _configured_slots(settings.local_roster, privacy=tier)
-    return [_ling3_slot(privacy=tier), _gemma_slot(privacy=tier), _flashnext_slot(privacy=tier)]
+    return [_deepseek_slot(privacy=tier), _venus_slot(privacy=tier), _qwen4_slot(privacy=tier)]
 
 
 def roster_for_lane(lane: str) -> list[ReviewerSlot]:
@@ -253,12 +236,9 @@ def roster_for_lane(lane: str) -> list[ReviewerSlot]:
 
 # Capability-ordered rotation for the aggregator/digest failover pool. All seats route through the
 # router, so ordering is by synthesis capability; a `preferred` seat is promoted to the front.
-# After sonnet: Flash-Next first among locals for synthesis duty (instruction 1.00, ~23 t/s on
-# delphi; took Lightning's place 2026-09-24), then Ling 3 (instruction 1.00, best reviewer, but
-# slow hekaton decode), then Gemma (instruction 1.00 but the most verbose thinker — fine work,
-# slow synthesis). Only providers actually present in the given slots are used, so this
-# order spans both rosters.
-ROTATION_ORDER = ("sonnet-5", "flashnext", "ling3", "gemma")
+# After sonnet: deepseek (strongest local reviewer, 109-119 t/s), then venus, then qwen4. Only
+# providers actually present in the given slots are used, so this order spans both rosters.
+ROTATION_ORDER = ("sonnet-5", "deepseek", "venus", "qwen4")
 
 
 def rotation_pool(slots: list[ReviewerSlot], *, role: str, preferred: str | None = None) -> Pool:
