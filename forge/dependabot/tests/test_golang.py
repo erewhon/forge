@@ -306,3 +306,23 @@ class TestEvidence:
         eligible, reason = auto_eligible(bundle)
         assert eligible is False
         assert "advisory track" in reason and "PyPI-only" in reason
+
+
+class TestGoEnv:
+    """A parent go.work must never redirect the scan to another project's modules."""
+
+    def test_workspace_mode_is_off_without_a_repo_go_work(self, tmp_path):
+        assert golang._go_env(tmp_path)["GOWORK"] == "off"
+
+    def test_a_repo_owned_go_work_is_respected(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GOWORK", raising=False)
+        (tmp_path / "go.work").write_text("go 1.26\n")
+        assert "GOWORK" not in golang._go_env(tmp_path)
+
+    def test_every_go_subprocess_gets_the_env(self, tmp_path):
+        with patch("forge.dependabot.ecosystems.golang.subprocess.run") as m:
+            m.return_value.returncode = 0
+            m.return_value.stdout = ""
+            golang.GoEcosystem().scan_outdated(tmp_path)
+            golang.GoEcosystem()._govulncheck(tmp_path, 5)
+        assert [c.kwargs["env"]["GOWORK"] for c in m.call_args_list] == ["off", "off"]

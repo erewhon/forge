@@ -61,6 +61,23 @@ ecosystem. Backends:
 - **Advisory branch**: everything else (major bumps, any gate miss, missing risk evidence, or a
   degraded quorum) — pushed as a branch with a Forge task filed for human review.
 
+## Branch and task lifecycle
+
+A package has one live bump at a time, per repo:
+
+- **Re-runs update in place.** `deps/<package>-<version>` is the bumper's own namespace. If the
+  branch already exists (locally or on origin) the run adopts it and force-moves it to the fresh
+  commit; the commit it replaced is dropped when nothing else references it. The decision log
+  records `branch_updated: true` for a re-push. Nothing outside `deps/` is ever force-moved.
+- **Newer bumps supersede older branches.** After pushing a branch for version V, older `deps/`
+  branches for the same package are deleted locally and on origin (`superseded_branches` in the
+  log). Branches are matched by the bump commit's subject, so a hand-made branch under `deps/`
+  is left alone, as is any version that does not order (Go pseudo-versions).
+- **Tasks follow.** Advisory tasks are keyed `deps:{project}:{package}:{target}`. Filing a newer
+  target closes this project's older Ready tasks for the package; a Ready task whose target the
+  lockfile already reached (including by this run's merge) is closed too. Only Ready rows are
+  closed, only in the run's own project, and only on the Forge task store.
+
 ## Decision log
 
 Decisions are appended as JSONL records to `forge/dependabot/logs/auto.jsonl` in the agent's

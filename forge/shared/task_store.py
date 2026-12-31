@@ -210,6 +210,28 @@ class ForgeTaskStore:
             and str(r.get("external_ref", "") or "").startswith(ref_prefix)
         ]
 
+    def rows_by_ref_prefix(self, project: str, ref_prefix: str) -> list[dict[str, str]]:
+        """Rows of *project* (any status) whose external_ref starts with *ref_prefix*, as
+        ``{"task", "status", "external_ref"}``. Not part of the ``TaskStore`` protocol: it
+        exists for reconcilers (the dependency bumper superseding its own stale tasks), which
+        probe for it and skip on backends that lack it."""
+        from forge.task_worker.nous_client import _read_db_content, require_nous
+
+        require_nous()
+        from nous_mcp.workflow import _query_tasks
+
+        rows = _query_tasks(_read_db_content(), project=project, include_done=True, limit=None)
+        return [
+            {
+                "task": str(r.get("task", "")).strip(),
+                "status": str(r.get("status", "") or ""),
+                "external_ref": ref,
+            }
+            for r in rows
+            if str(r.get("task", "")).strip()
+            and (ref := str(r.get("external_ref", "") or "").strip()).startswith(ref_prefix)
+        ]
+
     def queue(self, *, project: str | None = None) -> list[QueueRow]:
         # One cross-project query; blocked resolution matches list_rows exactly. Row
         # normalization mirrors waves._row_from_raw (null-as-manual, bad priority → 99)

@@ -17,9 +17,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from forge.dependabot.branches import supersede_older_branches
 from forge.dependabot.config import settings
 from forge.dependabot.ecosystems import EcosystemError, resolve_ecosystem
-from forge.dependabot.emit import emit_advisory
+from forge.dependabot.emit import emit_advisory, reconcile_tasks
 from forge.dependabot.models import (
     BumpCandidate,
     BumpResult,
@@ -65,6 +66,23 @@ def _signoff(diff_text: str, *, pr_ref: str, context: str) -> SignoffResult:
 
 def _branch_for(candidate: BumpCandidate) -> str:
     return f"{settings.branch_prefix}/{slugify(candidate.name)}-{slugify(candidate.latest)}"
+
+
+def _supersede(repo_path: Path, candidate: BumpCandidate, branch: str, log) -> list[str]:
+    """After *branch* is pushed, drop the older ``deps/`` branches for the same package.
+    Best-effort by contract: a cleanup failure never changes the run's outcome."""
+    try:
+        return supersede_older_branches(
+            repo_path,
+            prefix=settings.branch_prefix,
+            package=candidate.name,
+            target=candidate.latest,
+            keep=branch,
+            log=log,
+        )
+    except Exception as e:  # noqa: BLE001
+        log(f"warning: superseding older {settings.branch_prefix}/ branches failed: {e}")
+        return []
 
 
 def _pick(candidates: list[BumpCandidate]) -> tuple[BumpCandidate, bool]:
@@ -162,7 +180,11 @@ def auto_bump(
     def _advisory(reason: str, *, passed: bool | None = None, so=None) -> BumpResult:
         log(f"advisory: {reason}")
         try:
-            push_branch(repo_path, branch, _commit_message(candidate, evidence))
+            # replace_existing: `branch` is in the bumper's own namespace, so a same-name
+            # branch from an earlier run is updated in place instead of failing the push.
+            pushed = push_branch(
+                repo_path, branch, _commit_message(candidate, evidence), replace_existing=True
+            )
             repark_working_copy(repo_path, base)
         except VCSError as e:
             # Same cleanup contract as the post-gate action: revert whatever is uncommitted,
@@ -177,12 +199,23 @@ def auto_bump(
             return BumpResult(
                 status="error", reason=f"{reason}; push failed: {e}", candidate=candidate
             )
+        superseded = _supersede(repo_path, candidate, branch, log)
         emitted = emit_advisory(
             candidate, evidence, reason, project=project, branch=branch, log=log
         )
         if emitted is not None:
             log(f"advisory task: {emitted.line()}")
-        _log(repo_path, "advisory", reason, candidate, evidence, passed=passed, so=so)
+        _log(
+            repo_path,
+            "advisory",
+            reason,
+            candidate,
+            evidence,
+            passed=passed,
+            so=so,
+            branch_updated=pushed.updated,
+            superseded=superseded,
+        )
         return BumpResult(
             status="advisory",
             reason=reason,
@@ -217,7 +250,9 @@ def auto_bump(
     # bump stays a side head. A VCS failure here is still fail-closed: revert, best-effort
     # repark, log, error status — never a traceback and never a half-acted merge.
     try:
-        push = push_branch(repo_path, branch, _commit_message(candidate, evidence))
+        push = push_branch(
+            repo_path, branch, _commit_message(candidate, evidence), replace_existing=True
+        )
         status, merged = "branched", False
         if auto_merge:
             advance_main(repo_path, push.change_id)
@@ -240,7 +275,20 @@ def auto_bump(
             tests_passed=True,
         )
 
-    _log(repo_path, status, "", candidate, evidence, passed=True, so=so, change_id=push.change_id)
+    superseded = _supersede(repo_path, candidate, branch, log)
+    reconcile_tasks(candidate, project=project, mode="merged" if merged else "branched", log=log)
+    _log(
+        repo_path,
+        status,
+        "",
+        candidate,
+        evidence,
+        passed=True,
+        so=so,
+        change_id=push.change_id,
+        branch_updated=push.updated,
+        superseded=superseded,
+    )
     log(f"{status}: {branch} @ {push.change_id}" + (" (merged to main)" if merged else ""))
     return BumpResult(
         status=status,  # type: ignore[arg-type]
@@ -274,6 +322,8 @@ def _log(
     passed: bool | None = None,
     so: SignoffResult | None = None,
     change_id: str | None = None,
+    branch_updated: bool | None = None,
+    superseded: list[str] | None = None,
 ) -> None:
     try:
         log_decision(
@@ -286,6 +336,10 @@ def _log(
                 "candidate": candidate.model_dump(),
                 "evidence_complete": None if evidence is None else evidence.complete,
                 "change_id": change_id,
+                # True = an existing deps/ branch was re-pushed in place (a re-run), False =
+                # created; None when no push happened. Re-pushes are visible, not errors.
+                "branch_updated": branch_updated,
+                "superseded_branches": superseded or [],
                 "tests_passed": passed,
                 "signoff": None
                 if so is None

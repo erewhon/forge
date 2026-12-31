@@ -190,10 +190,26 @@ class PushResult:
     pushed: bool
     merged_to_main: bool = False
     detail: str = ""
+    # True when a same-name branch already existed (locally or on origin) and was replaced
+    # in place rather than created — only possible under ``replace_existing``.
+    updated: bool = False
 
 
-def push_branch(repo_path: Path, branch: str, message: str, *, push: bool = True) -> PushResult:
+def push_branch(
+    repo_path: Path,
+    branch: str,
+    message: str,
+    *,
+    push: bool = True,
+    replace_existing: bool = False,
+) -> PushResult:
     """Commit the working copy onto *branch* and push it to origin (the 'auto-PR' step).
+
+    ``replace_existing`` makes a re-run idempotent for a branch the caller OWNS (the bumper's
+    ``deps/`` namespace): a same-name branch left by an earlier run — locally or on origin —
+    is adopted and force-moved to the fresh commit instead of failing the push, and the
+    commit it used to point at is dropped when nothing else references it. Never pass it for
+    a branch a human may have pushed to.
 
     jj: the working-copy change is described, a bookmark is set at it, and pushed (jj 0.42+
     pushes new bookmarks by default — ``--allow-new`` no longer exists). git: a branch is
@@ -203,9 +219,13 @@ def push_branch(repo_path: Path, branch: str, message: str, *, push: bool = True
     """
     vcs = detect_vcs(repo_path)
     if vcs == "jj":
-        return _jj_push_branch(repo_path, branch, message, push=push)
+        return _jj_push_branch(
+            repo_path, branch, message, push=push, replace_existing=replace_existing
+        )
     if vcs == "git":
-        return _git_push_branch(repo_path, branch, message, push=push)
+        return _git_push_branch(
+            repo_path, branch, message, push=push, replace_existing=replace_existing
+        )
     raise VCSError(f"No VCS detected in {repo_path}")
 
 
@@ -225,7 +245,54 @@ def advance_main(
     raise VCSError(f"No VCS detected in {repo_path}")
 
 
-def _jj_push_branch(repo_path: Path, branch: str, message: str, *, push: bool) -> PushResult:
+def _jj_bookmark_commit(repo_path: Path, branch: str) -> str:
+    """Commit id the local bookmark *branch* points at; '' when absent or conflicted."""
+    res = _run(
+        [
+            "jj",
+            "bookmark",
+            "list",
+            branch,
+            "-T",
+            'if(normal_target, normal_target.commit_id(), "") ++ "\\n"',
+        ],
+        repo_path,
+    )
+    if res.returncode != 0:
+        return ""
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    return lines[0] if lines else ""
+
+
+def jj_abandon_if_unreferenced(repo_path: Path, commit_id: str) -> bool:
+    """Abandon *commit_id* when no bookmark, remote bookmark or the working copy reaches it.
+
+    The cleanup for a replaced or deleted automation branch: without it the commit the branch
+    used to point at stays behind as an anonymous head (live finding: four bookmark-less
+    duplicate bump commits in one repo). Anything still referenced, or immutable, is kept.
+    """
+    revset = f"({commit_id}) ~ ::(bookmarks() | remote_bookmarks() | @) ~ immutable()"
+    probe = _run(["jj", "log", "--no-graph", "-r", revset, "-T", 'commit_id ++ "\\n"'], repo_path)
+    if probe.returncode != 0 or not probe.stdout.strip():
+        return False
+    return _run(["jj", "abandon", "-r", commit_id], repo_path).returncode == 0
+
+
+def _jj_push_branch(
+    repo_path: Path, branch: str, message: str, *, push: bool, replace_existing: bool = False
+) -> PushResult:
+    previous = ""
+    if replace_existing:
+        if push:
+            # A branch an earlier run pushed may exist on origin without a local bookmark
+            # (fresh clone, or the bookmark was forgotten). jj refuses to push over a
+            # non-tracking remote bookmark, so learn about it and adopt it BEFORE the local
+            # bookmark is set — tracking afterwards leaves the bookmark conflicted. Both
+            # calls are best-effort: they fail when origin has no such branch, the normal
+            # first-run case.
+            _run(["jj", "git", "fetch", "--branch", branch], repo_path)
+            _run(["jj", "bookmark", "track", branch, "--remote=origin"], repo_path)
+        previous = _jj_bookmark_commit(repo_path, branch)
     change_id = commit(repo_path, message)  # describes @, then advances with `jj new`
     if not change_id:
         raise VCSError("jj commit did not return a change id")
@@ -244,7 +311,18 @@ def _jj_push_branch(repo_path: Path, branch: str, message: str, *, push: bool) -
             raise VCSError(f"jj git push {branch} failed: {res.stderr.strip()}")
         pushed = True
         detail = (res.stderr.strip() or res.stdout.strip())[:500]
-    return PushResult(vcs="jj", branch=branch, change_id=change_id, pushed=pushed, detail=detail)
+    updated = False
+    if previous and previous != _jj_bookmark_commit(repo_path, branch):
+        updated = True
+        jj_abandon_if_unreferenced(repo_path, previous)
+    return PushResult(
+        vcs="jj",
+        branch=branch,
+        change_id=change_id,
+        pushed=pushed,
+        detail=detail,
+        updated=updated,
+    )
 
 
 def _jj_advance_main(repo_path: Path, change_id: str, *, main: str, push: bool) -> PushResult:
@@ -273,21 +351,56 @@ def _git_current_branch(repo_path: Path) -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
-def _git_push_branch(repo_path: Path, branch: str, message: str, *, push: bool) -> PushResult:
-    checkout = _run(["git", "checkout", "-b", branch], repo_path)
+def _git_ref_exists(repo_path: Path, ref: str) -> bool:
+    return _run(["git", "rev-parse", "--verify", "--quiet", ref], repo_path).returncode == 0
+
+
+def _git_push_branch(
+    repo_path: Path, branch: str, message: str, *, push: bool, replace_existing: bool = False
+) -> PushResult:
+    updated = False
+    if replace_existing:
+        if push:
+            # Refresh the remote-tracking ref so --force-with-lease has a current lease on a
+            # branch an earlier run pushed. Best-effort: fails when origin has no such branch.
+            _run(
+                [
+                    "git",
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                ],
+                repo_path,
+            )
+        updated = _git_ref_exists(repo_path, f"refs/heads/{branch}") or _git_ref_exists(
+            repo_path, f"refs/remotes/origin/{branch}"
+        )
+    # -B creates the branch or resets an existing one to HEAD, keeping the working changes.
+    flag = "-B" if replace_existing else "-b"
+    checkout = _run(["git", "checkout", flag, branch], repo_path)
     if checkout.returncode != 0:
-        raise VCSError(f"git checkout -b {branch} failed: {checkout.stderr.strip()}")
+        raise VCSError(f"git checkout {flag} {branch} failed: {checkout.stderr.strip()}")
     change_id = commit(repo_path, message)  # git add -A && git commit; returns short sha
     if not change_id:
         raise VCSError("git commit did not return a sha")
     detail, pushed = "", False
     if push:
-        res = _run(["git", "push", "-u", "origin", branch], repo_path)
+        cmd = ["git", "push", "-u", "origin", branch]
+        if replace_existing:
+            cmd.insert(2, "--force-with-lease")
+        res = _run(cmd, repo_path)
         if res.returncode != 0:
             raise VCSError(f"git push {branch} failed: {res.stderr.strip()}")
         pushed = True
         detail = (res.stderr.strip() or res.stdout.strip())[:500]
-    return PushResult(vcs="git", branch=branch, change_id=change_id, pushed=pushed, detail=detail)
+    return PushResult(
+        vcs="git",
+        branch=branch,
+        change_id=change_id,
+        pushed=pushed,
+        detail=detail,
+        updated=updated,
+    )
 
 
 def _git_advance_main(repo_path: Path, change_id: str, *, main: str, push: bool) -> PushResult:

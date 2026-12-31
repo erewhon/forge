@@ -100,6 +100,8 @@ def loop(monkeypatch, tmp_path):
         "push_branch": patch.object(ab, "push_branch", return_value=_push()),
         "advance_main": patch.object(ab, "advance_main", return_value=_push()),
         "emit_advisory": patch.object(ab, "emit_advisory", return_value=None),
+        "supersede_older_branches": patch.object(ab, "supersede_older_branches", return_value=[]),
+        "reconcile_tasks": patch.object(ab, "reconcile_tasks", return_value=False),
         "revert_changes": patch.object(ab, "revert_changes"),
         "get_changed_files": patch.object(ab, "get_changed_files", return_value=[]),
         "working_copy_base": patch.object(ab, "working_copy_base", return_value="base123"),
@@ -333,3 +335,61 @@ def test_signoff_seats_come_from_the_routine_lane(monkeypatch):
     monkeypatch.setattr(dep_settings, "signoff_lane", "frontier")
     ab._signoff("diff", pr_ref="x", context="c")
     assert captured["providers"][0] == "sonnet-5"
+
+
+# --- branch + task lifecycle wiring -----------------------------------------
+
+
+def _logged(tmp_path) -> dict:
+    import json
+
+    return json.loads((tmp_path / "auto.jsonl").read_text().splitlines()[-1])
+
+
+def test_bump_branch_is_pushed_in_place_and_older_ones_superseded(loop, tmp_path):
+    loop["supersede_older_branches"].return_value = ["deps/idna-3-12"]
+    loop["push_branch"].return_value = PushResult(
+        vcs="jj", branch="deps/idna-3-15", change_id="abc123", pushed=True, updated=True
+    )
+    result = ab.auto_bump(tmp_path, project="Meta", log=lambda m: None)
+    assert result.status == "branched"
+    assert loop["push_branch"].call_args.kwargs["replace_existing"] is True
+    kwargs = loop["supersede_older_branches"].call_args.kwargs
+    assert kwargs["package"] == "idna" and kwargs["target"] == "3.15"
+    assert kwargs["keep"] == "deps/idna-3-15" and kwargs["prefix"] == "deps"
+    record = _logged(tmp_path)
+    assert record["branch_updated"] is True
+    assert record["superseded_branches"] == ["deps/idna-3-12"]
+
+
+def test_merged_run_reconciles_tasks_as_merged(loop, tmp_path):
+    ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=lambda m: None)
+    assert loop["reconcile_tasks"].call_args.kwargs == {
+        "project": "Meta",
+        "mode": "merged",
+        "log": loop["reconcile_tasks"].call_args.kwargs["log"],
+    }
+
+
+def test_branched_run_reconciles_tasks_as_branched(loop, tmp_path):
+    ab.auto_bump(tmp_path, project="Meta", log=lambda m: None)
+    assert loop["reconcile_tasks"].call_args.kwargs["mode"] == "branched"
+
+
+def test_advisory_run_pushes_in_place_supersedes_and_logs(loop, tmp_path):
+    loop["run_tests"].return_value = (False, "boom")
+    result = ab.auto_bump(tmp_path, project="Meta", log=lambda m: None)
+    assert result.status == "advisory"
+    assert loop["push_branch"].call_args.kwargs["replace_existing"] is True
+    loop["supersede_older_branches"].assert_called_once()
+    # The advisory path reconciles inside emit_advisory (it needs the new task's ref).
+    loop["reconcile_tasks"].assert_not_called()
+    assert _logged(tmp_path)["branch_updated"] is False
+
+
+def test_supersede_failure_never_changes_the_outcome(loop, tmp_path):
+    loop["supersede_older_branches"].side_effect = RuntimeError("remote hung up")
+    logged: list[str] = []
+    result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=logged.append)
+    assert result.status == "merged"
+    assert any("remote hung up" in line for line in logged)

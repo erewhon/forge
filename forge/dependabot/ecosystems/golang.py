@@ -28,6 +28,7 @@ pass; until then the demotion is deliberate, not a gap.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -63,6 +64,20 @@ def _iter_json_objects(text: str):
         yield obj
 
 
+def _go_env(repo: Path) -> dict[str, str]:
+    """Environment for go tooling run against *repo*.
+
+    A ``go.work`` in a PARENT directory silently redirects every go command to the workspace's
+    modules: ``go list -m all`` then scans other projects' dependencies and govulncheck refuses
+    ``./...`` (live finding: a checkout under a directory holding an unrelated go.work). The
+    bumper works on one module, so workspace mode is switched off unless the repo carries its
+    own go.work."""
+    env = os.environ.copy()
+    if not (repo / "go.work").exists():
+        env["GOWORK"] = "off"
+    return env
+
+
 class GoEcosystem:
     name = "go"
 
@@ -74,6 +89,7 @@ class GoEcosystem:
         result = subprocess.run(
             ["go", "list", "-u", "-m", "-json", "all"],
             cwd=str(repo),
+            env=_go_env(repo),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -118,7 +134,12 @@ class GoEcosystem:
         )
         for cmd in commands:
             result = subprocess.run(
-                cmd, cwd=str(repo), capture_output=True, text=True, timeout=timeout
+                cmd,
+                cwd=str(repo),
+                env=_go_env(repo),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
             )
             if result.returncode != 0:
                 revert_changes(repo)
@@ -161,6 +182,7 @@ class GoEcosystem:
         proc = subprocess.run(
             ["govulncheck", "-scan", "package", "-json", "./..."],
             cwd=str(repo),
+            env=_go_env(repo),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -175,6 +197,7 @@ class GoEcosystem:
         proc = subprocess.run(
             ["osv-scanner", "--format", "json", "--lockfile", "go.sum"],
             cwd=str(repo),
+            env=_go_env(repo),
             capture_output=True,
             text=True,
             timeout=timeout,
