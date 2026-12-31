@@ -17,8 +17,9 @@ WorkingDirectory=%h/forge
 
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
-# Suite + audit + sign-off can take a while on a busy day.
-TimeoutStartSec=2400
+# Suite + audit + sign-off can take a while on a busy day, and --auto-merge then waits for
+# the forge's CI run on the pushed branch (DEPENDABOT_CI_TIMEOUT, default 3600s).
+TimeoutStartSec=6600
 
 # Exit codes: 0 = merged/branched/no-candidates; 1 = advisory or error. An advisory run
 # therefore shows this unit as "failed" — that is deliberate visibility: the details are in

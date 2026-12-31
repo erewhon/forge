@@ -1,7 +1,7 @@
 """The dependabot bumper's scan → bump → gate → act loop (mirrors testing's autotest.py).
 
     scan → pick → apply bump → [manifest-only] → [green suite] → [supply-chain sign-off]
-         → push branch (→ advance main with --auto-merge)
+         → push branch (→ [forge CI green on the pushed commit] → advance main, --auto-merge)
       │ policy-ineligible or any gate miss → push advisory branch → Forge task → stop
 
 Fail-closed is inherited from the testing loop: the loop can END at advisory (branch pushed,
@@ -31,6 +31,7 @@ from forge.dependabot.prompts import SUPPLY_CHAIN_SIGNOFF, render_evidence
 from forge.shared.automerge import (
     advance_main,
     classify_manifest_only,
+    commit_sha,
     log_decision,
     push_branch,
     repark_working_copy,
@@ -38,6 +39,7 @@ from forge.shared.automerge import (
     working_copy_base,
     working_diff,
 )
+from forge.shared.forge_ci import CIVerdict, has_ci_workflows, wait_for_status
 from forge.shared.signoff import SignoffResult, SignoffSeat, full_quorum_signoff
 from forge.task_worker.tester import run_tests
 from forge.task_worker.vcs import VCSError, detect_vcs, get_changed_files, revert_changes
@@ -83,6 +85,32 @@ def _supersede(repo_path: Path, candidate: BumpCandidate, branch: str, log) -> l
     except Exception as e:  # noqa: BLE001
         log(f"warning: superseding older {settings.branch_prefix}/ branches failed: {e}")
         return []
+
+
+def ci_gate(repo_path: Path, change_id: str, log: Callable[[str], None]) -> tuple[bool, str]:
+    """The forge-CI gate, run after the bump branch is pushed and before main advances.
+
+    Returns (may_merge, reason). ``reason`` is '' when the forge reported success, a note when
+    the gate did not apply (and the local gates stand alone), or the failure text."""
+    mode = settings.ci_gate.strip().lower()
+    if mode == "off":
+        return True, "forge CI gate off"
+    required = mode == "required"
+    if not has_ci_workflows(repo_path):
+        if required:
+            return False, "forge CI gate: the repo has no .github/workflows to produce a verdict"
+        return True, "no CI workflows in the repo — local gates only"
+    try:
+        sha = commit_sha(repo_path, change_id)
+    except VCSError as e:
+        return False, f"forge CI gate: {e}"
+    log(f"waiting for forge CI on {sha[:12]} (up to {int(settings.ci_timeout)}s)")
+    verdict: CIVerdict = wait_for_status(repo_path, sha, timeout=settings.ci_timeout)
+    if verdict.ok:
+        return True, ""
+    if verdict.state == "unsupported" and not required:
+        return True, f"{verdict.detail} — local gates only"
+    return False, f"forge CI gate: {verdict.state} on {sha[:12]} — {verdict.detail}"
 
 
 def _pick(candidates: list[BumpCandidate]) -> tuple[BumpCandidate, bool]:
@@ -177,28 +205,9 @@ def auto_bump(
         candidate, findings, eco.lockfile_delta(repo_path), repo_root=repo_path
     )
 
-    def _advisory(reason: str, *, passed: bool | None = None, so=None) -> BumpResult:
-        log(f"advisory: {reason}")
-        try:
-            # replace_existing: `branch` is in the bumper's own namespace, so a same-name
-            # branch from an earlier run is updated in place instead of failing the push.
-            pushed = push_branch(
-                repo_path, branch, _commit_message(candidate, evidence), replace_existing=True
-            )
-            repark_working_copy(repo_path, base)
-        except VCSError as e:
-            # Same cleanup contract as the post-gate action: revert whatever is uncommitted,
-            # then best-effort repark — push_branch may have already committed the bump, and
-            # without the repark that commit becomes the mainline's parent (live finding).
-            try:
-                revert_changes(repo_path)
-                repark_working_copy(repo_path, base)
-            except VCSError as cleanup_err:
-                log(f"warning: cleanup after failed advisory push also failed: {cleanup_err}")
-            _log(repo_path, "error", f"{reason}; push failed: {e}", candidate, evidence, so=so)
-            return BumpResult(
-                status="error", reason=f"{reason}; push failed: {e}", candidate=candidate
-            )
+    def _file_advisory(reason: str, pushed, *, passed: bool | None = None, so=None) -> BumpResult:
+        """The branch is on origin and the working copy is reparked: supersede older branches,
+        file the task, log, and report advisory."""
         superseded = _supersede(repo_path, candidate, branch, log)
         emitted = emit_advisory(
             candidate, evidence, reason, project=project, branch=branch, log=log
@@ -224,6 +233,30 @@ def auto_bump(
             evidence=evidence,
             tests_passed=passed,
         )
+
+    def _advisory(reason: str, *, passed: bool | None = None, so=None) -> BumpResult:
+        log(f"advisory: {reason}")
+        try:
+            # replace_existing: `branch` is in the bumper's own namespace, so a same-name
+            # branch from an earlier run is updated in place instead of failing the push.
+            pushed = push_branch(
+                repo_path, branch, _commit_message(candidate, evidence), replace_existing=True
+            )
+            repark_working_copy(repo_path, base)
+        except VCSError as e:
+            # Same cleanup contract as the post-gate action: revert whatever is uncommitted,
+            # then best-effort repark — push_branch may have already committed the bump, and
+            # without the repark that commit becomes the mainline's parent (live finding).
+            try:
+                revert_changes(repo_path)
+                repark_working_copy(repo_path, base)
+            except VCSError as cleanup_err:
+                log(f"warning: cleanup after failed advisory push also failed: {cleanup_err}")
+            _log(repo_path, "error", f"{reason}; push failed: {e}", candidate, evidence, so=so)
+            return BumpResult(
+                status="error", reason=f"{reason}; push failed: {e}", candidate=candidate
+            )
+        return _file_advisory(reason, pushed, passed=passed, so=so)
 
     eligible, why_not = auto_eligible(evidence, require_attestation=settings.require_attestation)
     if not eligible:
@@ -254,7 +287,17 @@ def auto_bump(
             repo_path, branch, _commit_message(candidate, evidence), replace_existing=True
         )
         status, merged = "branched", False
+        ci_note = ""
         if auto_merge:
+            # 7. Gate — the forge's own CI verdict on the pushed commit. A miss ends in
+            # advisory with the branch already on origin; it never falls through to a merge.
+            may_merge, ci_note = ci_gate(repo_path, push.change_id, log)
+            if not may_merge:
+                log(f"advisory: {ci_note}")
+                repark_working_copy(repo_path, base)
+                return _file_advisory(ci_note, push, passed=True, so=so)
+            if ci_note:
+                log(ci_note)
             advance_main(repo_path, push.change_id)
             status, merged = "merged", True
         else:
@@ -280,7 +323,7 @@ def auto_bump(
     _log(
         repo_path,
         status,
-        "",
+        ci_note,
         candidate,
         evidence,
         passed=True,

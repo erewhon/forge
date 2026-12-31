@@ -11,6 +11,8 @@ from forge.dependabot.models import AuditFinding, BumpCandidate, EvidenceBundle
 from forge.shared.automerge import ManifestOnlyVerdict, PushResult
 from forge.shared.signoff import SignoffResult
 
+_REAL_CI_GATE = ab.ci_gate  # captured before the `loop` fixture patches it
+
 
 def _candidate(delta: str = "minor") -> BumpCandidate:
     return BumpCandidate(name="idna", current="3.11", latest="3.15", delta=delta)
@@ -102,6 +104,7 @@ def loop(monkeypatch, tmp_path):
         "emit_advisory": patch.object(ab, "emit_advisory", return_value=None),
         "supersede_older_branches": patch.object(ab, "supersede_older_branches", return_value=[]),
         "reconcile_tasks": patch.object(ab, "reconcile_tasks", return_value=False),
+        "ci_gate": patch.object(ab, "ci_gate", return_value=(True, "")),
         "revert_changes": patch.object(ab, "revert_changes"),
         "get_changed_files": patch.object(ab, "get_changed_files", return_value=[]),
         "working_copy_base": patch.object(ab, "working_copy_base", return_value="base123"),
@@ -393,3 +396,93 @@ def test_supersede_failure_never_changes_the_outcome(loop, tmp_path):
     result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=logged.append)
     assert result.status == "merged"
     assert any("remote hung up" in line for line in logged)
+
+
+# --- forge CI gate -----------------------------------------------------------
+
+
+def test_auto_merge_waits_for_forge_ci_before_advancing_main(loop, tmp_path):
+    order: list[str] = []
+    loop["push_branch"].side_effect = lambda *a, **k: (order.append("push"), _push())[1]
+    loop["ci_gate"].side_effect = lambda *a, **k: (order.append("ci"), (True, ""))[1]
+    loop["advance_main"].side_effect = lambda *a, **k: (order.append("merge"), _push())[1]
+    result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=lambda m: None)
+    assert result.status == "merged"
+    assert order == ["push", "ci", "merge"]
+
+
+def test_red_forge_ci_ends_in_advisory_and_never_merges(loop, tmp_path):
+    loop["ci_gate"].return_value = (False, "forge CI gate: failure on abc123 — test_postgres")
+    result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=lambda m: None)
+    assert result.status == "advisory"
+    assert "forge CI gate: failure" in result.reason
+    loop["advance_main"].assert_not_called()
+    loop["push_branch"].assert_called_once()  # the branch is already on origin — no re-push
+    loop["repark_working_copy"].assert_called_once_with(tmp_path, "base123")
+    loop["emit_advisory"].assert_called_once()
+    assert _logged(tmp_path)["status"] == "advisory"
+
+
+def test_branch_only_run_does_not_wait_for_ci(loop, tmp_path):
+    ab.auto_bump(tmp_path, project="Meta", log=lambda m: None)
+    loop["ci_gate"].assert_not_called()
+
+
+def test_skipped_ci_gate_is_recorded_on_the_merge(loop, tmp_path):
+    loop["ci_gate"].return_value = (True, "no CI workflows in the repo — local gates only")
+    result = ab.auto_bump(tmp_path, project="Meta", auto_merge=True, log=lambda m: None)
+    assert result.status == "merged"
+    assert "local gates only" in _logged(tmp_path)["reason"]
+
+
+class TestCiGate:
+    """ci_gate itself — the fixture's patch is stopped so the real function runs."""
+
+    @pytest.fixture
+    def gate(self, loop, monkeypatch, tmp_path):
+        monkeypatch.setattr(ab.settings, "ci_gate", "auto")
+        monkeypatch.setattr(ab, "commit_sha", lambda repo, rev: "f" * 40)
+        (tmp_path / ".github" / "workflows").mkdir(parents=True)
+        (tmp_path / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+        return _REAL_CI_GATE
+
+    def _verdict(self, monkeypatch, state: str, detail: str = "d"):
+        from forge.shared.forge_ci import CIVerdict
+
+        monkeypatch.setattr(ab, "wait_for_status", lambda *a, **k: CIVerdict(state, detail))
+
+    def test_success_merges(self, gate, monkeypatch, tmp_path):
+        self._verdict(monkeypatch, "success")
+        assert gate(tmp_path, "abc", lambda m: None) == (True, "")
+
+    @pytest.mark.parametrize("state", ["failure", "pending", "none", "error"])
+    def test_anything_but_success_blocks(self, gate, monkeypatch, tmp_path, state):
+        self._verdict(monkeypatch, state)
+        ok, reason = gate(tmp_path, "abc", lambda m: None)
+        assert ok is False and state in reason
+
+    def test_unsupported_remote_falls_back_to_local_gates_in_auto(
+        self, gate, monkeypatch, tmp_path
+    ):
+        self._verdict(monkeypatch, "unsupported", "remote 'origin' is not a Soft Serve remote")
+        ok, reason = gate(tmp_path, "abc", lambda m: None)
+        assert ok is True and "local gates only" in reason
+
+    def test_unsupported_remote_blocks_when_required(self, gate, monkeypatch, tmp_path):
+        monkeypatch.setattr(ab.settings, "ci_gate", "required")
+        self._verdict(monkeypatch, "unsupported")
+        assert gate(tmp_path, "abc", lambda m: None)[0] is False
+
+    def test_repo_without_workflows_skips_in_auto_and_blocks_when_required(
+        self, gate, monkeypatch, tmp_path
+    ):
+        (tmp_path / ".github" / "workflows" / "ci.yml").unlink()
+        self._verdict(monkeypatch, "failure")  # must not even be consulted
+        assert gate(tmp_path, "abc", lambda m: None)[0] is True
+        monkeypatch.setattr(ab.settings, "ci_gate", "required")
+        assert gate(tmp_path, "abc", lambda m: None)[0] is False
+
+    def test_off_never_waits(self, gate, monkeypatch, tmp_path):
+        monkeypatch.setattr(ab.settings, "ci_gate", "off")
+        self._verdict(monkeypatch, "failure")
+        assert gate(tmp_path, "abc", lambda m: None)[0] is True

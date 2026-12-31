@@ -426,6 +426,22 @@ def _git_advance_main(repo_path: Path, change_id: str, *, main: str, push: bool)
     )
 
 
+def commit_sha(repo_path: Path, rev: str) -> str:
+    """Full 40-hex commit id of *rev* (a jj change id or a git rev) — what a forge keys its
+    commit statuses on. ``push_branch`` returns the short form."""
+    vcs = detect_vcs(repo_path)
+    if vcs == "jj":
+        res = _run(["jj", "log", "--no-graph", "-r", rev, "-T", "commit_id"], repo_path)
+    elif vcs == "git":
+        res = _run(["git", "rev-parse", "--verify", f"{rev}^{{commit}}"], repo_path)
+    else:
+        raise VCSError(f"No VCS detected in {repo_path}")
+    sha = res.stdout.strip()
+    if res.returncode != 0 or not sha:
+        raise VCSError(f"could not resolve {rev} to a commit id: {res.stderr.strip()}")
+    return sha
+
+
 def working_copy_base(repo_path: Path) -> str:
     """The revision the working copy currently sits on — capture BEFORE a loop mutates the
     working copy so :func:`repark_working_copy` can return there after a branch push.

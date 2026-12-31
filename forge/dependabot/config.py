@@ -32,6 +32,17 @@ class DependabotSettings(BaseSettings):
     metadata_timeout: float = 20.0
     max_candidates: int = 20
     require_attestation: bool = True
+    # The forge-CI gate before an auto-merge: after the bump branch is pushed, wait for the
+    # forge's own CI verdict on that commit and advance main only on success.
+    #   "auto"     — gate when the repo has CI workflows and origin is a forge whose status can
+    #                be read (Soft Serve with sprinkles); otherwise merge on the local gates.
+    #   "required" — no readable CI verdict means no merge (advisory instead).
+    #   "off"      — never wait; the local gates alone decide.
+    ci_gate: str = "auto"
+    # Upper bound on the wait. A suite with a service-container job can take tens of minutes,
+    # and a push may queue behind another run; the systemd unit's TimeoutStartSec must exceed
+    # this plus the local gates.
+    ci_timeout: float = 3600.0
 
 
 settings = DependabotSettings()

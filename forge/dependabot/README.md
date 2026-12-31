@@ -57,7 +57,14 @@ ecosystem. Backends:
 ## Threshold policy
 
 - **Auto-merge branch**: manifest-only diff, green suite, and full-quorum supply-chain sign-off
-  — only for clean patch or minor bumps.
+  — only for clean patch or minor bumps. With `--auto-merge` one more gate runs after the
+  branch is pushed: the bumper waits for the forge's own CI verdict on that commit
+  (`ssh <forge> repo status <repo> <sha> --follow`, Soft Serve with sprinkles) and advances
+  main only on `success`. A red, missing or timed-out run ends in advisory with the branch
+  already on origin. `DEPENDABOT_CI_GATE` is `auto` (gate when the repo has
+  `.github/workflows` and origin's status is readable, otherwise local gates only),
+  `required` (no verdict, no merge) or `off`; `DEPENDABOT_CI_TIMEOUT` bounds the wait
+  (default 3600s).
 - **Advisory branch**: everything else (major bumps, any gate miss, missing risk evidence, or a
   degraded quorum) — pushed as a branch with a Forge task filed for human review.
 
