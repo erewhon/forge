@@ -18,11 +18,11 @@ CLI surfaces pinned by live capture on 2026-07-11 (go 1.26.4, govulncheck v1.6.0
   same capture). Findings carry the module, current version, and ``fixed_version``; the
   catalog is joined by id only for summary/aliases.
 
-Evidence posture: there is no Go-native provenance source wired yet (yanked / release age /
-attestation / Scorecard are PyPI-only), so ``collect_evidence`` always returns
-``complete=False`` with an explicit ``incomplete_reason`` — every Go bump rides the
-advisory track by construction. deps.dev is the candidate source for a future Go evidence
-pass; until then the demotion is deliberate, not a gap.
+Evidence posture: ``forge.dependabot.go_evidence`` builds the bundle from the module's
+retraction status and release time, the checksum database's record for the target, and the
+origin repository's Scorecard. A Go bump is auto-eligible when that evidence is complete, the
+go.sum lines match the checksum database, and the release is past the cooldown — see that
+module for why the bar includes a release-age floor.
 """
 
 from __future__ import annotations
@@ -36,16 +36,15 @@ from pathlib import Path
 from forge.dependabot.audit import AuditError
 from forge.dependabot.bump import BumpError
 from forge.dependabot.config import settings
+from forge.dependabot.go_evidence import (
+    collect_go_evidence,
+    fetch_module_info,
+    release_age_days,
+)
 from forge.dependabot.models import AuditFinding, BumpCandidate, EvidenceBundle
 from forge.dependabot.scan import _DELTA_ORDER, ScanError, classify_delta
-from forge.dependabot.supply_chain import split_findings
 from forge.shared.automerge import working_diff
 from forge.task_worker.vcs import VCSError, get_changed_files, revert_changes
-
-_GO_INCOMPLETE_REASON = (
-    "no Go-native provenance evidence source yet (yanked/release-age/attestation/Scorecard "
-    "signals are PyPI-only) — Go bumps ride the advisory track by construction"
-)
 
 
 def _iter_json_objects(text: str):
@@ -207,6 +206,22 @@ class GoEcosystem:
             raise AuditError(f"osv-scanner failed (exit {proc.returncode}): {proc.stderr.strip()}")
         return _parse_osv_scanner(proc.stdout)
 
+    # --- deferral -----------------------------------------------------------------------
+
+    def defer_reason(self, repo: Path, candidate: BumpCandidate) -> str | None:
+        """Why this candidate should wait for a later run, or None to attempt it now.
+
+        A release younger than the cooldown cannot auto-merge (see ``go_evidence``), and
+        filing a review task for it would only add a task that resolves itself in days. An
+        undeterminable age does not defer — the bump proceeds and the policy judges it."""
+        floor = settings.go_min_release_age_days
+        if not floor:
+            return None
+        age = release_age_days(fetch_module_info(repo, candidate.name, candidate.latest))
+        if age is not None and age < floor:
+            return f"released {age} day(s) ago, inside the {floor}-day cooldown"
+        return None
+
     # --- evidence -----------------------------------------------------------------------
 
     def collect_evidence(
@@ -217,16 +232,8 @@ class GoEcosystem:
         *,
         repo_root: Path,
     ) -> EvidenceBundle:
-        """Audit split + lockfile delta only; complete=False by construction (see module doc)."""
-        findings_current, findings_target = split_findings(findings, candidate)
-        return EvidenceBundle(
-            candidate=candidate,
-            findings_current=findings_current,
-            findings_target=findings_target,
-            lockfile_changes=lock_delta,
-            complete=False,
-            incomplete_reason=_GO_INCOMPLETE_REASON,
-        )
+        """Retraction, release age, checksum-database agreement and Scorecard for the target."""
+        return collect_go_evidence(candidate, findings, lock_delta, repo_root=repo_root)
 
 
 # ---------------------------------------------------------------------------

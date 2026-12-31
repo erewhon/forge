@@ -17,7 +17,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from forge.dependabot.branches import supersede_older_branches
+from forge.dependabot.branches import list_bump_branches, supersede_older_branches
 from forge.dependabot.config import settings
 from forge.dependabot.ecosystems import EcosystemError, resolve_ecosystem
 from forge.dependabot.emit import emit_advisory, reconcile_tasks
@@ -113,6 +113,30 @@ def ci_gate(repo_path: Path, change_id: str, log: Callable[[str], None]) -> tupl
     return False, f"forge CI gate: {verdict.state} on {sha[:12]} — {verdict.detail}"
 
 
+def _attempt_order(repo_path: Path, candidates: list[BumpCandidate]) -> list[BumpCandidate]:
+    """Candidates never attempted first (scan order kept), then those that already have a bump
+    branch for this exact target, least recently attempted first.
+
+    One candidate per run with a fixed pick starves the queue: a bump that keeps ending in
+    advisory (a release still inside its cooldown, a red suite) would be re-picked every run
+    and nothing behind it would ever be tried. Attempted bumps are still retried — round-robin,
+    once nothing new is waiting — so a release that has since cooled down gets merged."""
+    try:
+        attempted = {
+            (b.package.lower(), b.target): b.committed
+            for b in list_bump_branches(repo_path, settings.branch_prefix)
+        }
+    except Exception:  # noqa: BLE001 — ordering is an optimisation; scan order is the fallback
+        return candidates
+
+    def key(c: BumpCandidate) -> tuple[str, str]:
+        return (c.name.lower(), c.latest)
+
+    fresh = [c for c in candidates if key(c) not in attempted]
+    retry = sorted((c for c in candidates if key(c) in attempted), key=lambda c: attempted[key(c)])
+    return fresh + retry
+
+
 def _pick(candidates: list[BumpCandidate]) -> tuple[BumpCandidate, bool]:
     """(candidate, pre_eligible): the first patch/minor candidate rides the auto track; when
     none qualifies even pre-evidence, the top candidate goes straight to advisory."""
@@ -174,7 +198,27 @@ def auto_bump(
         f"{len(findings)} audit finding(s) repo-wide"
     )
 
-    candidate, pre_eligible = _pick(candidates)
+    # Candidates the adapter says to leave for a later run (a release still inside its
+    # cooldown) are skipped BEFORE anything is applied: no branch, no task, and the run moves
+    # on to the next candidate instead of spending itself on a bump that cannot merge yet.
+    ordered = _attempt_order(repo_path, candidates)
+    defer_reason = getattr(eco, "defer_reason", None)
+    if defer_reason is not None:
+        kept: list[BumpCandidate] = []
+        for c in ordered:
+            why = defer_reason(repo_path, c)
+            if why:
+                log(f"deferred: {c.name} {c.current} -> {c.latest} — {why}")
+            else:
+                kept.append(c)
+        if not kept:
+            return BumpResult(
+                status="no-candidates",
+                reason=f"all {len(ordered)} outdated candidate(s) deferred to a later run",
+            )
+        ordered = kept
+
+    candidate, pre_eligible = _pick(ordered)
     branch = _branch_for(candidate)
 
     if dry_run:

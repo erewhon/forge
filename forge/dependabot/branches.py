@@ -24,8 +24,8 @@ _TIMEOUT = 30
 _SUBJECT_RE = re.compile(r"^deps: bump (?P<name>\S+) (?P<current>\S+) -> (?P<target>\S+)$")
 _JJ_TEMPLATE = (
     'name ++ "\\t" ++ if(remote, remote, "") ++ "\\t" ++ if(normal_target, '
-    'normal_target.commit_id() ++ "\\t" ++ normal_target.description().first_line(), "\\t")'
-    ' ++ "\\n"'
+    'normal_target.commit_id() ++ "\\t" ++ normal_target.committer().timestamp().utc().format("%s")'
+    ' ++ "\\t" ++ normal_target.description().first_line(), "\\t\\t") ++ "\\n"'
 )
 
 
@@ -52,6 +52,7 @@ class BumpBranch:
     package: str
     target: str
     commit_id: str
+    committed: int = 0  # unix time of the tip commit — when this bump was last attempted
     local: bool = False
     remote: bool = False
 
@@ -60,17 +61,23 @@ def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT, cwd=cwd)
 
 
-def _collect(rows: list[tuple[str, bool, str, str]]) -> list[BumpBranch]:
-    """(name, is_remote, commit, subject) rows → one BumpBranch per name. The local ref wins
-    for the package/target reading; a ref whose subject is not a bump commit is ignored."""
+def _collect(rows: list[tuple[str, bool, str, str, str]]) -> list[BumpBranch]:
+    """(name, is_remote, commit, unix time, subject) rows → one BumpBranch per name. The local
+    ref wins for the package/target reading; a ref whose tip is not a bump commit is ignored."""
     found: dict[str, BumpBranch] = {}
-    for name, is_remote, commit_id, subject in sorted(rows, key=lambda r: r[1]):
+    for name, is_remote, commit_id, stamp, subject in sorted(rows, key=lambda r: r[1]):
         m = _SUBJECT_RE.match(subject.strip())
         if m is None:
             continue
         b = found.setdefault(
             name,
-            BumpBranch(name=name, package=m["name"], target=m["target"], commit_id=commit_id),
+            BumpBranch(
+                name=name,
+                package=m["name"],
+                target=m["target"],
+                commit_id=commit_id,
+                committed=int(stamp) if stamp.isdigit() else 0,
+            ),
         )
         if is_remote:
             b.remote = True
@@ -82,25 +89,25 @@ def _collect(rows: list[tuple[str, bool, str, str]]) -> list[BumpBranch]:
 def list_bump_branches(repo: Path, prefix: str) -> list[BumpBranch]:
     """Every ``<prefix>/*`` branch, local or on origin, whose tip is a bumper commit."""
     vcs = detect_vcs(repo)
-    rows: list[tuple[str, bool, str, str]] = []
+    rows: list[tuple[str, bool, str, str, str]] = []
     if vcs == "jj":
         res = _run(["jj", "bookmark", "list", "--all-remotes", "-T", _JJ_TEMPLATE], repo)
         if res.returncode != 0:
             return []
         for line in res.stdout.splitlines():
-            parts = line.split("\t", 3)
-            if len(parts) != 4 or not parts[0].startswith(f"{prefix}/") or not parts[2]:
+            parts = line.split("\t", 4)
+            if len(parts) != 5 or not parts[0].startswith(f"{prefix}/") or not parts[2]:
                 continue
-            name, remote, commit_id, subject = parts
+            name, remote, commit_id, stamp, subject = parts
             if remote not in ("", "origin"):  # "git" is the colocated mirror, not a remote
                 continue
-            rows.append((name, remote == "origin", commit_id, subject))
+            rows.append((name, remote == "origin", commit_id, stamp, subject))
     elif vcs == "git":
         res = _run(
             [
                 "git",
                 "for-each-ref",
-                "--format=%(refname)%09%(objectname)%09%(subject)",
+                "--format=%(refname)%09%(objectname)%09%(committerdate:unix)%09%(subject)",
                 f"refs/heads/{prefix}/",
                 f"refs/remotes/origin/{prefix}/",
             ],
@@ -109,14 +116,15 @@ def list_bump_branches(repo: Path, prefix: str) -> list[BumpBranch]:
         if res.returncode != 0:
             return []
         for line in res.stdout.splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
                 continue
-            ref, commit_id, subject = parts
+            ref, commit_id, stamp, subject = parts
             if ref.startswith("refs/heads/"):
-                rows.append((ref.removeprefix("refs/heads/"), False, commit_id, subject))
+                rows.append((ref.removeprefix("refs/heads/"), False, commit_id, stamp, subject))
             else:
-                rows.append((ref.removeprefix("refs/remotes/origin/"), True, commit_id, subject))
+                name = ref.removeprefix("refs/remotes/origin/")
+                rows.append((name, True, commit_id, stamp, subject))
     return _collect(rows)
 
 

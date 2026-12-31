@@ -22,6 +22,28 @@ from forge.dependabot.models import AuditFinding, BumpCandidate
 from forge.dependabot.policy import auto_eligible
 from forge.dependabot.scan import ScanError
 
+
+@pytest.fixture(autouse=True)
+def _offline_go_evidence(monkeypatch):
+    """The adapter's evidence fetchers reach the go toolchain and the network; these tests
+    exercise the adapter, so every source is unreachable. go_evidence has its own tests."""
+    import functools
+
+    from forge.dependabot import go_evidence
+
+    monkeypatch.setattr(
+        golang,
+        "collect_go_evidence",
+        functools.partial(
+            go_evidence.collect_go_evidence,
+            fetch_info=lambda repo, module, version: None,
+            fetch_record=lambda module, version: None,
+            fetch_sumdb_setting=lambda repo: None,
+            fetch_scorecard=lambda url: None,
+        ),
+    )
+
+
 FIXTURES = Path(__file__).parent / "fixtures"
 GO_LIST_FIXTURE = (FIXTURES / "go_list_outdated.json").read_text()
 GOVULNCHECK_FIXTURE = (FIXTURES / "govulncheck_module.json").read_text()
@@ -293,19 +315,13 @@ class TestEvidence:
         assert [f.vuln_id for f in bundle.findings_target] == ["GO-STILL-PRESENT"]
         assert bundle.lockfile_changes == ["golang.org/x/net 0.52.0->0.53.0"]
 
-    def test_evidence_is_incomplete_by_construction_with_reason(self, tmp_path):
+    def test_unreachable_evidence_sources_leave_the_bundle_incomplete(self, tmp_path):
+        """Never a crash, never a pass: with no metadata and no checksum record the bump is
+        ineligible and lands on the advisory track."""
         bundle = GoEcosystem().collect_evidence(_candidate(), [], [], repo_root=tmp_path)
         assert bundle.complete is False
-        assert bundle.incomplete_reason is not None
-        assert "PyPI-only" in bundle.incomplete_reason
-
-    def test_policy_demotes_go_bump_with_the_adapter_reason(self, tmp_path):
-        """The acceptance contract: a Go candidate with no provenance signals lands on the
-        advisory track and the reason names the absent signals — never a crash, never a pass."""
-        bundle = GoEcosystem().collect_evidence(_candidate(), [], [], repo_root=tmp_path)
         eligible, reason = auto_eligible(bundle)
-        assert eligible is False
-        assert "advisory track" in reason and "PyPI-only" in reason
+        assert eligible is False and "evidence incomplete" in reason
 
 
 class TestGoEnv:
@@ -326,3 +342,29 @@ class TestGoEnv:
             golang.GoEcosystem().scan_outdated(tmp_path)
             golang.GoEcosystem()._govulncheck(tmp_path, 5)
         assert [c.kwargs["env"]["GOWORK"] for c in m.call_args_list] == ["off", "off"]
+
+
+class TestDeferral:
+    def _info(self, monkeypatch, info):
+        monkeypatch.setattr(golang, "fetch_module_info", lambda repo, module, version: info)
+
+    def test_release_inside_the_cooldown_is_deferred(self, monkeypatch, tmp_path):
+        from datetime import UTC, datetime, timedelta
+
+        fresh = (datetime.now(UTC) - timedelta(days=1, hours=2)).isoformat()
+        self._info(monkeypatch, {"Time": fresh})
+        why = GoEcosystem().defer_reason(tmp_path, _candidate())
+        assert why is not None and "released 1 day(s) ago" in why
+
+    def test_release_past_the_cooldown_is_attempted(self, monkeypatch, tmp_path):
+        self._info(monkeypatch, {"Time": "2020-01-01T00:00:00Z"})
+        assert GoEcosystem().defer_reason(tmp_path, _candidate()) is None
+
+    def test_unknown_age_is_not_deferred(self, monkeypatch, tmp_path):
+        self._info(monkeypatch, None)
+        assert GoEcosystem().defer_reason(tmp_path, _candidate()) is None
+
+    def test_no_floor_means_no_deferral(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings, "go_min_release_age_days", 0)
+        self._info(monkeypatch, {"Time": "2999-01-01T00:00:00Z"})
+        assert GoEcosystem().defer_reason(tmp_path, _candidate()) is None

@@ -33,9 +33,14 @@ ecosystem. Backends:
   Scorecard, PEP 740 attestation).
 - **go** — `go list -u -m -json all` / `go get <mod>@<ver>` + `go mod tidy` /
   `govulncheck -scan package -json ./...` (osv-scanner fallback; neither installed fails
-  closed). There is **no Go-native provenance source wired yet**, so evidence is incomplete
-  by construction and every Go bump rides the advisory track — with
-  `TASK_STORE_BACKEND=git-bug` the advisory files straight into the target repo. Two Go
+  closed). Evidence (`go_evidence.py`): retraction status and release time from
+  `go list -m -json -retracted`, agreement of the bump's `go.sum` lines with the checksum
+  database (`sum.golang.org/lookup`), and the origin repository's Scorecard. A Go patch/minor
+  bump is auto-eligible when that evidence is complete, the target is not retracted, the
+  checksums match, and the release is at least `DEPENDABOT_GO_MIN_RELEASE_AGE_DAYS` old
+  (default 7): the checksum database proves the bytes are immutable, not that the author is
+  legitimate, so time stands in for the publisher attestation PyPI has. A release inside the
+  cooldown is deferred — no branch, no task — and the run moves to the next candidate. Two Go
   behaviors to expect on the branch: minimum-version-selection ripple (bumping a module can
   raise its own requirements' minimums), and a one-time `go mod tidy` cleanup on repos whose
   go.mod carried stale `// indirect` annotations. The `--redundancy-report` sub-mode remains
@@ -80,6 +85,9 @@ A package has one live bump at a time, per repo:
   branches for the same package are deleted locally and on origin (`superseded_branches` in the
   log). Branches are matched by the bump commit's subject, so a hand-made branch under `deps/`
   is left alone, as is any version that does not order (Go pseudo-versions).
+- **Attempt order.** One candidate per run: candidates with no bump branch for their current
+  target go first; ones already attempted are retried least-recent first, so a bump that keeps
+  ending in advisory cannot starve the rest.
 - **Tasks follow.** Advisory tasks are keyed `deps:{project}:{package}:{target}`. Filing a newer
   target closes this project's older Ready tasks for the package; a Ready task whose target the
   lockfile already reached (including by this run's merge) is closed too. Only Ready rows are

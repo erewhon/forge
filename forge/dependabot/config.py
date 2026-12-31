@@ -32,6 +32,10 @@ class DependabotSettings(BaseSettings):
     metadata_timeout: float = 20.0
     max_candidates: int = 20
     require_attestation: bool = True
+    # Go bumps auto-merge only when the target has been public this long. The checksum database
+    # cannot tell a legitimate release from a hijacked one; time is what lets a bad release be
+    # noticed and retracted first.
+    go_min_release_age_days: int = 7
     # The forge-CI gate before an auto-merge: after the bump branch is pushed, wait for the
     # forge's own CI verdict on that commit and advance main only on success.
     #   "auto"     — gate when the repo has CI workflows and origin is a forge whose status can

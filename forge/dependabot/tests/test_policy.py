@@ -186,7 +186,7 @@ class TestRenderEvidence:
         assert "typosquat signal: none" in out
         assert "maintainer identity changed across the bump: unknown" in out
         assert "new install/build scripts at target: unknown" in out
-        assert "target PEP 740 attested on PyPI: YES" in out
+        assert "target has PEP 740 attestations on PyPI: YES" in out
         assert "OpenSSF Scorecard: 7.2 (pypa/idna)" in out
         assert "idna 3.11->3.15" in out
         assert "evidence complete: yes" in out

@@ -58,6 +58,14 @@ class EvidenceBundle(BaseModel):
     reachable: bool | None = None
     lockfile_changes: list[str] = Field(default_factory=list)
     complete: bool = False
+    # Release-age floor in days, set by adapters whose integrity evidence is weaker than a
+    # publisher attestation (Go: the checksum database proves immutability, not authorship).
+    # 0 = no floor. An undeterminable age under a floor is ineligible.
+    min_age_days: int = 0
+    # How this ecosystem words the two registry signals in policy reasons and the evidence
+    # block, so a Go advisory does not talk about PyPI.
+    yanked_label: str = "yanked on PyPI"
+    attestation_label: str = "PEP 740 attestations on PyPI"
     # Set by adapters that KNOW why their evidence is incomplete (e.g. an ecosystem with no
     # provenance source wired) — becomes the advisory task's headline instead of the generic
     # "evidence incomplete" text. None means the incompleteness is a runtime fetch failure.

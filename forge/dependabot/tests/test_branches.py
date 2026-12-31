@@ -136,6 +136,10 @@ def test_jj_newer_bump_removes_older_branches_locally_and_on_origin(jj_repo):
     _sh(repo, "jj", "git", "fetch")
     _bump(repo, "deps/foo-1-10", "foo", "1.0", "1.10", "v1.10\n")
 
+    listed = {b.name: b for b in list_bump_branches(repo, "deps")}
+    assert listed["deps/foo-1-1"].remote and not listed["deps/foo-1-1"].local
+    assert all(b.committed > 1_600_000_000 for b in listed.values())
+
     logged: list[str] = []
     removed = supersede_older_branches(
         repo, prefix="deps", package="foo", target="1.10", keep="deps/foo-1-10", log=logged.append
@@ -233,7 +237,9 @@ def test_git_newer_bump_removes_older_branches_locally_and_on_origin(git_clone, 
     _bump(clone, "deps/foo-1-2", "foo", "1.0", "1.2", "v1.2\n")
     _bump(clone, "deps/foo-1-10", "foo", "1.0", "1.10", "v1.10\n")
 
-    names = {b.name for b in list_bump_branches(clone, "deps")}
+    listed = list_bump_branches(clone, "deps")
+    assert all(b.committed > 1_600_000_000 for b in listed)  # real commit times, both forms
+    names = {b.name for b in listed}
     assert names == {"deps/foo-1-1", "deps/foo-1-2", "deps/foo-1-10", "deps/bar-2-0"}
 
     removed = supersede_older_branches(

@@ -105,6 +105,7 @@ def loop(monkeypatch, tmp_path):
         "supersede_older_branches": patch.object(ab, "supersede_older_branches", return_value=[]),
         "reconcile_tasks": patch.object(ab, "reconcile_tasks", return_value=False),
         "ci_gate": patch.object(ab, "ci_gate", return_value=(True, "")),
+        "list_bump_branches": patch.object(ab, "list_bump_branches", return_value=[]),
         "revert_changes": patch.object(ab, "revert_changes"),
         "get_changed_files": patch.object(ab, "get_changed_files", return_value=[]),
         "working_copy_base": patch.object(ab, "working_copy_base", return_value="base123"),
@@ -486,3 +487,85 @@ class TestCiGate:
         monkeypatch.setattr(ab.settings, "ci_gate", "off")
         self._verdict(monkeypatch, "failure")
         assert gate(tmp_path, "abc", lambda m: None)[0] is True
+
+
+# --- attempt order -----------------------------------------------------------
+
+
+def _c(name: str, latest: str = "1.1", delta: str = "patch") -> BumpCandidate:
+    return BumpCandidate(name=name, current="1.0", latest=latest, delta=delta)
+
+
+def _attempted(name: str, target: str, committed: int):
+    from forge.dependabot.branches import BumpBranch
+
+    return BumpBranch(
+        name=f"deps/{name}", package=name, target=target, commit_id="c", committed=committed
+    )
+
+
+def test_unattempted_candidates_go_before_ones_with_a_branch(loop, tmp_path):
+    loop["scan_outdated"].return_value = [_c("cooling"), _c("fresh", delta="minor"), _c("other")]
+    loop["list_bump_branches"].return_value = [_attempted("cooling", "1.1", 100)]
+    result = ab.auto_bump(tmp_path, dry_run=True, log=lambda m: None)
+    assert result.candidate.name == "fresh"
+
+
+def test_a_branch_for_an_older_target_does_not_count_as_attempted(loop, tmp_path):
+    loop["scan_outdated"].return_value = [_c("pkg", latest="1.2"), _c("fresh")]
+    loop["list_bump_branches"].return_value = [_attempted("pkg", "1.1", 100)]
+    assert ab.auto_bump(tmp_path, dry_run=True, log=lambda m: None).candidate.name == "pkg"
+
+
+def test_attempted_candidates_are_retried_least_recent_first(loop, tmp_path):
+    loop["scan_outdated"].return_value = [_c("a"), _c("b"), _c("c")]
+    loop["list_bump_branches"].return_value = [
+        _attempted("a", "1.1", 300),
+        _attempted("b", "1.1", 100),
+        _attempted("c", "1.1", 200),
+    ]
+    assert ab.auto_bump(tmp_path, dry_run=True, log=lambda m: None).candidate.name == "b"
+
+
+def test_branch_listing_failure_falls_back_to_scan_order(loop, tmp_path):
+    loop["scan_outdated"].return_value = [_c("a"), _c("b")]
+    loop["list_bump_branches"].side_effect = RuntimeError("jj exploded")
+    assert ab.auto_bump(tmp_path, dry_run=True, log=lambda m: None).candidate.name == "a"
+
+
+# --- deferral ----------------------------------------------------------------
+
+
+class _DeferringEcosystem(_StubEcosystem):
+    def __init__(self, mocks, deferred: set[str]) -> None:
+        super().__init__(mocks)
+        self.deferred = deferred
+
+    def defer_reason(self, repo, candidate):
+        return "inside the cooldown" if candidate.name in self.deferred else None
+
+
+def _deferring(loop, deferred: set[str]):
+    mocks = {k: loop[k] for k in ("scan_outdated", "run_audit", "apply_bump", "lockfile_delta")}
+    mocks["collect_evidence"] = loop["collect_evidence"]
+    loop["resolve_ecosystem"].return_value = _DeferringEcosystem(mocks, deferred)
+
+
+def test_deferred_candidates_are_skipped_without_branch_or_task(loop, tmp_path):
+    loop["scan_outdated"].return_value = [_c("young"), _c("ready")]
+    _deferring(loop, {"young"})
+    logged: list[str] = []
+    result = ab.auto_bump(tmp_path, project="Meta", log=logged.append)
+    assert result.candidate.name == "ready" and result.status == "branched"
+    loop["push_branch"].assert_called_once()
+    assert any(line.startswith("deferred: young") for line in logged)
+
+
+def test_all_deferred_is_a_quiet_no_candidates_run(loop, tmp_path):
+    loop["scan_outdated"].return_value = [_c("young"), _c("younger")]
+    _deferring(loop, {"young", "younger"})
+    result = ab.auto_bump(tmp_path, project="Meta", log=lambda m: None)
+    assert result.status == "no-candidates" and "deferred" in result.reason
+    loop["apply_bump"].assert_not_called()
+    loop["push_branch"].assert_not_called()
+    loop["emit_advisory"].assert_not_called()

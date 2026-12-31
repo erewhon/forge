@@ -41,7 +41,19 @@ def auto_eligible(
     if evidence.target_yanked is None:
         return False, "yanked status undeterminable — treated as incomplete evidence"
     if evidence.target_yanked:
-        return False, f"target version {c.latest} is yanked on PyPI"
+        return False, f"target version {c.latest} is {evidence.yanked_label}"
+    if evidence.min_age_days:
+        age = evidence.package_age_days
+        if age is None:
+            return False, (
+                f"release age of {c.latest} undeterminable — a {evidence.min_age_days}-day "
+                "cooldown applies to this ecosystem"
+            )
+        if age < evidence.min_age_days:
+            return False, (
+                f"target {c.latest} was released {age} day(s) ago — under the "
+                f"{evidence.min_age_days}-day cooldown; a later run picks it up"
+            )
     if evidence.findings_target:
         ids = ", ".join(f.vuln_id for f in evidence.findings_target[:3])
         return False, f"known vulnerabilities remain at {c.latest}: {ids}"
@@ -68,7 +80,7 @@ def auto_eligible(
     if require_attestation and evidence.target_attested is not True:
         if evidence.target_attested is False:
             return False, (
-                f"target {c.latest} publishes no PEP 740 attestations on PyPI — "
+                f"target {c.latest} publishes no {evidence.attestation_label} — "
                 "not attested by posture"
             )
         return False, (

@@ -44,13 +44,14 @@ def render_evidence(evidence: EvidenceBundle) -> str:
         f"- package: {c.name} {c.current} -> {c.latest} (delta: {c.delta})",
         f"- vulnerabilities fixed by this bump: {fixed}",
         f"- vulnerabilities REMAINING at target: {residual}",
-        f"- target yanked on PyPI: {_tri(evidence.target_yanked)}",
+        f"- target {evidence.yanked_label}: {_tri(evidence.target_yanked)}",
         "- target release age: "
         + (
             f"{evidence.package_age_days} day(s)"
             if evidence.package_age_days is not None
             else "unknown"
-        ),
+        )
+        + (f" (cooldown: {evidence.min_age_days} days)" if evidence.min_age_days else ""),
         f"- changelog: {evidence.changelog_url or 'none found'}",
         "- typosquat signal: "
         + (
@@ -60,7 +61,7 @@ def render_evidence(evidence: EvidenceBundle) -> str:
         ),
         f"- maintainer identity changed across the bump: {_tri(evidence.maintainer_changed)}",
         f"- new install/build scripts at target: {_tri(evidence.new_install_scripts)}",
-        f"- target PEP 740 attested on PyPI: {_tri(evidence.target_attested)}",
+        f"- target has {evidence.attestation_label}: {_tri(evidence.target_attested)}",
         f"- OpenSSF Scorecard: {evidence.scorecard_score or 'unavailable'} "
         f"({evidence.scorecard_repo or 'no source repo mapped'})",
         f"- lockfile changes: {'; '.join(evidence.lockfile_changes) or 'none parsed'}",
